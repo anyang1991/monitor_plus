@@ -9,6 +9,7 @@ import ResetCardsPanel from "./components/ResetCardsPanel.vue";
 import ServerCard from "./components/ServerCard.vue";
 import SettingsPanel from "./components/SettingsPanel.vue";
 import { describeResetCards } from "./reset-cards";
+import { describeAnnouncement } from "./tibo-announcement";
 import type { QuotaSnapshot, GptSnapshot, TiboSnapshot, ServerUpdate, AppConfig } from "./types";
 
 const glmSnap = ref<QuotaSnapshot | null>(null);
@@ -61,28 +62,55 @@ function resetCountdown(ms: number | null | undefined): string {
   return h > 0 ? `${h}时${m}分后重置` : `${m}分后重置`;
 }
 
-let unlisteners: UnlistenFn[] = [];
+interface MonitorSnapshots {
+  glm: QuotaSnapshot | null;
+  gpt: GptSnapshot | null;
+  tibo: TiboSnapshot | null;
+}
 
+const unlisteners: UnlistenFn[] = [];
+let disposed = false;
 
 onMounted(async () => {
   cardsTimer = window.setInterval(() => (cardsNow.value = Date.now()), 1000);
-  config.value = await invoke<AppConfig>("get_config");
-  opacity.value = config.value.opacity;
-  collapsed.value = config.value.collapsed;
-
-  unlisteners.push(
-    await listen<QuotaSnapshot>("glm-update", (e) => (glmSnap.value = e.payload)),
-    await listen<GptSnapshot>("gpt-update", (e) => (gptSnap.value = e.payload)),
-    await listen<TiboSnapshot>("tibo-update", (e) => (tiboSnap.value = e.payload)),
-    await listen<ServerUpdate>("server-update", (e) => {
+  const registrations = [
+    listen<QuotaSnapshot>("glm-update", (e) => (glmSnap.value = e.payload)),
+    listen<GptSnapshot>("gpt-update", (e) => (gptSnap.value = e.payload)),
+    listen<TiboSnapshot>("tibo-update", (e) => (tiboSnap.value = e.payload)),
+    listen<ServerUpdate>("server-update", (e) => {
       serverMap.value[e.payload.id] = e.payload;
     }),
-    await listen<number>("opacity-changed", (e) => (opacity.value = e.payload)),
-  );
+    listen<number>("opacity-changed", (e) => (opacity.value = e.payload)),
+  ].map(async (registration) => {
+    const unlisten = await registration;
+    if (disposed) unlisten();
+    else unlisteners.push(unlisten);
+  });
+
+  try {
+    await Promise.all(registrations);
+    if (disposed) return;
+    const [loadedConfig, snapshots] = await Promise.all([
+      invoke<AppConfig>("get_config"),
+      invoke<MonitorSnapshots>("get_monitor_snapshots"),
+    ]);
+    if (disposed) return;
+    config.value = loadedConfig;
+    opacity.value = loadedConfig.opacity;
+    collapsed.value = loadedConfig.collapsed;
+
+    // 轮询可以早于页面启动，恢复已缓存结果时保留更新的事件。
+    if (snapshots.glm && snapshots.glm.fetched_at_ms > (glmSnap.value?.fetched_at_ms ?? 0)) glmSnap.value = snapshots.glm;
+    if (snapshots.gpt && snapshots.gpt.fetched_at_ms > (gptSnap.value?.fetched_at_ms ?? 0)) gptSnap.value = snapshots.gpt;
+    if (snapshots.tibo && snapshots.tibo.fetched_at_ms > (tiboSnap.value?.fetched_at_ms ?? 0)) tiboSnap.value = snapshots.tibo;
+  } catch (error) {
+    if (!disposed) console.error("monitor-plus startup failed", error);
+  }
 });
 
 onUnmounted(() => {
-  unlisteners.forEach((u) => u());
+  disposed = true;
+  unlisteners.forEach((unlisten) => unlisten());
   window.clearInterval(cardsTimer);
   window.clearTimeout(adaptiveTimer);
 });
@@ -96,41 +124,7 @@ function hideWindow() {
   getCurrentWindow().hide().catch((e) => console.error("hide failed:", e));
 }
 
-/** Tibo 重置官宣：收起条展示剩余天数/小时数（不显示日期），悬停含日期与原话 */
-const tiboMsLeft = computed(() => {
-  const full = tiboSnap.value?.next_date_full;
-  if (!tiboSnap.value?.ok || !full) return null;
-  const target = Date.parse(full + "T23:59:59Z"); // 该 UTC 日期结束（近似 PT 当天结束）
-  return target - Date.now();
-});
-const tiboNextShort = computed(() => {
-  // 预告回退：无确定日期但 Tibo 预告了近期重置
-  if (tiboSnap.value?.preview_note) return "预告 1-2 天内";
-  const ms = tiboMsLeft.value;
-  if (ms == null) return "无计划";
-  if (ms <= 0) return "进行中";
-  const h = Math.floor(ms / 3600000);
-  if (h >= 48) return `还有 ${Math.floor(h / 24)} 天`;
-  if (h >= 1) return `还有 ${h} 小时`;
-  return `还有 ${Math.max(1, Math.round(ms / 60000))} 分钟`;
-});
-const tiboColor = computed(() => {
-  if (tiboSnap.value?.preview_note) return "#e6a23c"; // 预告 = 橙
-  const ms = tiboMsLeft.value ?? Infinity;
-  if (ms <= 24 * 3600000) return "#f56c6c";
-  if (ms <= 72 * 3600000) return "#e6a23c";
-  return "#67c23a";
-});
-const tiboTitle = computed(() => {
-  const t = tiboSnap.value;
-  if (!t?.ok) return t?.error ?? "Tibo 重置官宣获取中…";
-  if (t.preview_note) return `${t.preview_note}\n${t.summary ?? ""}${t.url ? "\n" + t.url : ""}`;
-  if (!t.next_date_full) return "Tibo 尚无下一次重置的官宣计划";
-  const ms = tiboMsLeft.value ?? 0;
-  const h = Math.max(1, Math.ceil(ms / 3600000));
-  const when = ms <= 0 ? "已开始" : h >= 48 ? `约 ${Math.floor(h / 24)} 天（${h} 小时）` : `约 ${h} 小时`;
-  return `Tibo 下次重置还有 ${when}（${t.next_date_full}）`;
-});
+const tiboAnnouncement = computed(() => describeAnnouncement(tiboSnap.value, cardsNow.value));
 
 /** 收起模式第二行：服务器小图标条 */
 const miniServers = computed(() =>
@@ -200,6 +194,7 @@ function requestAdaptiveWidth() {
 
 // 重置卡摘要为固定宽度，倒计时和卡片切换无需重设窗口。
 watch([collapsed, glmSnap, gptSnap, miniServers, serverNames], requestAdaptiveWidth);
+watch(() => tiboAnnouncement.value.value, requestAdaptiveWidth);
 watch(showSettings, requestAdaptiveWidth);
 
 </script>
@@ -235,9 +230,11 @@ watch(showSettings, requestAdaptiveWidth);
             周 <b :style="{ color: gptSnap?.weekly ? loadColor(gptSnap.weekly.used_percent) : '#f56c6c' }">
               {{ gptSnap?.weekly?.used_percent ?? "--" }}%</b>
           </span>
+        </template>
+        <template v-if="tiboSnap">
           <i class="mini-sep" />
-          <span class="mv mini-announcement" :title="tiboTitle">
-            X 官宣 <b :style="{ color: tiboColor }">{{ tiboNextShort }}</b>
+          <span class="mv mini-announcement" :title="tiboAnnouncement.tip">
+            X 官宣 <b :style="{ color: tiboAnnouncement.color }">{{ tiboAnnouncement.value }}</b>
           </span>
         </template>
         <button class="mini-expand" title="展开" @click="toggleCollapse">⌃</button>
@@ -430,7 +427,7 @@ body {
   gap: 8px;
   line-height: 16px;
 }
-.mini-announcement {
+.mv.mini-announcement {
   min-width: 0;
   flex-shrink: 1;
   overflow: hidden;

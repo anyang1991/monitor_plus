@@ -205,11 +205,19 @@ pub fn save(app: &AppHandle, config: &AppConfig) -> Result<(), String> {
     fs::rename(&tmp, &path).map_err(|e| format!("替换配置失败: {e}"))
 }
 
-/// 全局共享状态：配置 + 窗口位置缓存 + 轮询唤醒 + 共享 HTTP 客户端
+#[derive(Clone, Default, Serialize)]
+pub struct MonitorSnapshots {
+    pub glm: Option<crate::glm::QuotaSnapshot>,
+    pub gpt: Option<crate::gpt::GptSnapshot>,
+    pub tibo: Option<crate::tibo::TiboSnapshot>,
+}
+
+/// 全局共享状态：配置 + 窗口位置缓存 + 轮询唤醒 + 最近的服务快照
 pub struct AppState {
     pub config: Mutex<AppConfig>,
     pub pos: Mutex<Option<(i32, i32)>>,
     pub reload: tokio::sync::Notify,
+    pub monitor_snapshots: Mutex<MonitorSnapshots>,
     /// GLM 请求用：继承环境代理（全球端点可能需要）
     pub client: reqwest::Client,
     /// 服务器 Agent 请求用：强制直连（LAN 地址不能走代理）
@@ -233,10 +241,15 @@ impl AppState {
             config: Mutex::new(config),
             pos: Mutex::new(pos),
             reload: tokio::sync::Notify::new(),
+            monitor_snapshots: Mutex::new(MonitorSnapshots::default()),
             client: reqwest::Client::new(),
             direct_client,
             gpt_proxy_client,
         }
+    }
+
+    pub fn current_monitor_snapshots(&self) -> MonitorSnapshots {
+        self.monitor_snapshots.lock().unwrap().clone()
     }
 
     pub fn current_config(&self) -> AppConfig {

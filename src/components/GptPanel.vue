@@ -1,43 +1,11 @@
 <script setup lang="ts">
 import { computed, ref, onMounted, onUnmounted } from "vue";
+import { describeAnnouncement } from "../tibo-announcement";
 import type { GptSnapshot, GptWindowUsage, TiboSnapshot } from "../types";
 
 const props = defineProps<{ snap: GptSnapshot | null; tibo: TiboSnapshot | null }>();
 
-const resetRow = computed(() => {
-  const t = props.tibo;
-  if (!t) return null;
-  if (!t.ok) return { label: "X 官宣重置", value: t.error ?? "获取中…", err: true, tip: t.error ?? "" };
-  // 预告回退：无确定日期但 Tibo 预告了近期重置（与收起条一致）
-  if (!t.next_date_full && t.preview_note) {
-    return {
-      label: "X 官宣重置",
-      value: "预告 1-2 天内",
-      err: false,
-      color: "#e6a23c",
-      tip: `${t.preview_note}\n${t.summary ?? ""}`,
-    };
-  }
-  if (!t.next_date_full) return { label: "X 官宣重置", value: "无计划", err: false, tip: "Tibo 尚未官宣下一次重置" };
-  // 倒计时到该日期结束（UTC，近似 PT 当天结束）
-  const target = Date.parse(t.next_date_full + "T23:59:59Z");
-  const diff = target - now.value;
-  const h = Math.max(0, Math.floor(diff / 3600000));
-  let value: string;
-  if (diff <= 0) value = "进行中";
-  else {
-    if (h >= 48) value = `还有 ${Math.floor(h / 24)} 天`;
-    else if (h >= 1) value = `还有 ${h} 小时`;
-    else value = `还有 ${Math.max(1, Math.round(diff / 60000))} 分钟`;
-  }
-  return {
-    label: "X 官宣重置",
-    value,
-    err: false,
-    tip: `Tibo 官宣重置日 ${t.next_date_full}`,
-    color: value === "进行中" ? "#f56c6c" : h >= 48 ? "#67c23a" : h >= 24 ? "#e6a23c" : "#f56c6c",
-  };
-});
+const announcement = computed(() => describeAnnouncement(props.tibo, now.value));
 
 const now = ref(Date.now());
 let timer: number | undefined;
@@ -77,65 +45,65 @@ const rows = computed(() => {
 </script>
 
 <template>
-  <div v-if="snap?.configured" class="gpt-panel">
-    <div class="gpt-header">
-      <span class="gpt-title" :title="snap?.plan_debug ?? ''">GPT Codex</span>
-      <span v-if="snap?.plan" class="plan-badge">{{ snap.plan }}</span>
-      <span v-if="snap?.key_source === 'codex'" class="key-src" title="token 自动读取自本机 ~/.codex/auth.json">Codex</span>
-    </div>
-    <div
-      v-if="snap?.ok && !snap?.plan && snap?.plan_debug"
-      class="plan-debug"
-      :title="snap.plan_debug"
-    >
-      套餐获取失败：{{ snap.plan_debug.slice(0, 90) }}
-    </div>
+  <div v-if="snap?.configured || tibo" class="gpt-panel">
+    <template v-if="snap?.configured">
+      <div class="gpt-header">
+        <span class="gpt-title" :title="snap?.plan_debug ?? ''">GPT Codex</span>
+        <span v-if="snap?.plan" class="plan-badge">{{ snap.plan }}</span>
+        <span v-if="snap?.key_source === 'codex'" class="key-src" title="token 自动读取自本机 ~/.codex/auth.json">Codex</span>
+      </div>
+      <div
+        v-if="snap?.ok && !snap?.plan && snap?.plan_debug"
+        class="plan-debug"
+        :title="snap.plan_debug"
+      >
+        套餐获取失败：{{ snap.plan_debug.slice(0, 90) }}
+      </div>
 
-    <div v-if="!snap?.ok" class="gpt-status err" :title="snap?.error ?? ''">
-      {{ snap?.error ?? "正在获取…" }}
-    </div>
-    <template v-else>
-      <div v-for="row in rows" :key="row.key" class="quota-row">
-        <div class="quota-line">
-          <span class="quota-label">{{ row.label }}</span>
-          <span
-            class="quota-pct"
-            :style="{ color: color(row.entry.used_percent) }"
-            :title="`已用 ${row.entry.used_percent}%，剩余 ${Math.max(0, 100 - row.entry.used_percent)}%`"
-          >
-            已用 {{ row.entry.used_percent }}%
-          </span>
-        </div>
-        <div class="bar">
-          <div
-            class="bar-fill"
-            :style="{ width: Math.min(100, row.entry.used_percent) + '%', background: color(row.entry.used_percent) }"
-          />
-        </div>
-        <div class="quota-sub">
-          <span>{{ countdown(row.entry.reset_at_ms) }}</span>
-          <span v-if="snap?.credits_balance" class="quota-usage">${{ snap.credits_balance }} credits</span>
-        </div>
+      <div v-if="!snap?.ok" class="gpt-status err" :title="snap?.error ?? ''">
+        {{ snap?.error ?? "正在获取…" }}
       </div>
-      <div v-if="resetRow" class="quota-row" :title="resetRow.tip">
-        <div class="quota-line">
-          <span class="quota-label">{{ resetRow.label }}</span>
-          <span
-            class="quota-pct"
-            :style="{ color: resetRow.err ? '#f56c6c' : resetRow.color }"
-          >{{ resetRow.value }}</span>
+      <template v-else>
+        <div v-for="row in rows" :key="row.key" class="quota-row">
+          <div class="quota-line">
+            <span class="quota-label">{{ row.label }}</span>
+            <span
+              class="quota-pct"
+              :style="{ color: color(row.entry.used_percent) }"
+              :title="`已用 ${row.entry.used_percent}%，剩余 ${Math.max(0, 100 - row.entry.used_percent)}%`"
+            >
+              已用 {{ row.entry.used_percent }}%
+            </span>
+          </div>
+          <div class="bar">
+            <div
+              class="bar-fill"
+              :style="{ width: Math.min(100, row.entry.used_percent) + '%', background: color(row.entry.used_percent) }"
+            />
+          </div>
+          <div class="quota-sub">
+            <span>{{ countdown(row.entry.reset_at_ms) }}</span>
+            <span v-if="snap?.credits_balance" class="quota-usage">${{ snap.credits_balance }} credits</span>
+          </div>
         </div>
-        <div v-if="!resetRow.err && props.tibo?.next_date_full" class="quota-sub">
-          <span class="quota-usage" :title="props.tibo?.signal_summary ?? ''">
-            {{ props.tibo?.stale ? "数据可能过期" : "Tibo 官宣追踪" }}
-          </span>
-        </div>
-      </div>
+      </template>
     </template>
+    <div v-if="tibo" class="quota-row" :title="announcement.tip">
+      <div class="quota-line">
+        <span class="quota-label">X 官宣重置</span>
+        <span class="quota-pct" :style="{ color: announcement.color }">{{ announcement.value }}</span>
+      </div>
+      <div v-if="announcement.detail" class="quota-sub">
+        <span class="quota-usage announcement-detail">{{ announcement.detail }}</span>
+      </div>
+    </div>
   </div>
 </template>
 
 <style scoped>
+.announcement-detail {
+  overflow-wrap: anywhere;
+}
 .gpt-panel {
   padding: 0 12px 6px;
   border-top: 1px solid #ffffff0d;

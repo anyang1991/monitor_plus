@@ -1,31 +1,24 @@
+use crate::reset_cards::parse_expiry_ms;
 use serde::Serialize;
 use serde_json::Value;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// Tibo（Codex 负责人 @thsottiaux）重置官宣追踪，数据来自公共聚合源
-/// （yurenpai/tibo-reset-live 项目同款默认源）
 const FEED_URL: &str = "https://codex-reset.com/api/feed";
+const DAY_MS: u64 = 86_400_000;
 
 #[derive(Clone, Serialize, Default, Debug)]
 pub struct TiboSnapshot {
     pub ok: bool,
     pub error: Option<String>,
-    /// 下一次重置日期短格式 "MM-DD"；无计划为 None
     pub next_date: Option<String>,
-    /// 完整日期 "YYYY-MM-DD"
     pub next_date_full: Option<String>,
-    /// Tibo 原话摘要
+    pub effective_at_ms: Option<u64>,
     pub summary: Option<String>,
-    /// 推文链接
     pub url: Option<String>,
-    /// 官宣时间（ISO）
     pub announced_at: Option<String>,
     pub confidence: Option<String>,
-    /// 无确定日期但有预告帖时的说明（前端显示"预告"而非"无计划"）
     pub preview_note: Option<String>,
-    /// 最近一条明确时间信号（如 "Lands tomorrow before 10am PST"）
     pub signal_summary: Option<String>,
-    /// 聚合源是否标记数据过期
     pub stale: bool,
     pub fetched_at_ms: u64,
 }
@@ -37,169 +30,157 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// 今天 UTC 日期 "YYYY-MM-DD"
-fn today_utc() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    civil_from_days(secs.div_euclid(86400))
+fn utc_date(ms: u64) -> String {
+    let unix_seconds = (ms / 1000) as i64;
+    time::OffsetDateTime::from_unix_timestamp(unix_seconds)
+        .map(|date| date.date().to_string())
+        .unwrap_or_default()
 }
 
-/// Howard Hinnant civil_from_days：天数 → "YYYY-MM-DD"
-fn civil_from_days(days: i64) -> String {
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    format!("{y:04}-{m:02}-{d:02}")
+fn summary(value: &Value, key: &str) -> Option<String> {
+    value
+        .get(key)?
+        .as_str()
+        .map(|text| text.chars().take(160).collect())
 }
 
-/// 从 feed 事件数组里选出"下一次重置"：type=reset 且 date >= 今天 UTC，取最近的一条
-fn pick_next_reset<'a>(body: &'a Value, today: &str) -> Option<&'a Value> {
-    let events = body.get("events")?.as_array()?;
-    events
-        .iter()
-        .filter(|e| e.get("type").and_then(Value::as_str) == Some("reset"))
-        .filter_map(|e| e.get("date").and_then(Value::as_str).map(|d| (d, e)))
-        .filter(|(date, _)| *date >= today)
-        .min_by_key(|(date, _)| *date)
-        .map(|(_, e)| e)
+fn recent(ts: u64, now: u64) -> bool {
+    ts <= now && now - ts <= 2 * DAY_MS
 }
 
-pub async fn poll_once(client: &reqwest::Client) -> TiboSnapshot {
-    let resp = match client
-        .get(FEED_URL)
-        .header("Accept", "application/json")
-        .timeout(Duration::from_secs(15))
-        .send()
-        .await
-    {
-        Ok(r) => r,
-        Err(e) => {
-            return TiboSnapshot {
-                ok: false,
-                error: Some(format!("请求失败: {e}")),
-                fetched_at_ms: now_ms(),
-                ..Default::default()
-            }
-        }
+fn next_reset(events: &[Value], now: u64) -> Option<(&Value, Option<u64>, Option<String>)> {
+    let resets = || {
+        events.iter().filter(|event| {
+            event["type"].as_str() == Some("reset") && event["preview"].as_bool() != Some(true)
+        })
     };
-    if !resp.status().is_success() {
+
+    if let Some((event, time)) = resets()
+        .filter_map(|event| Some((event, parse_expiry_ms(&event["effective_at"])?)))
+        .filter(|&(_, time)| time >= now)
+        .min_by_key(|&(_, time)| time)
+    {
+        return Some((event, Some(time), Some(utc_date(time))));
+    }
+
+    let today = utc_date(now);
+    if let Some((event, day)) = resets()
+        // 旧版 feed 没有 time_kind，其 date 是日期；它也不提供具体时间。
+        .filter(|event| event["time_kind"].is_null() && event["effective_at"].is_null())
+        .filter_map(|event| Some((event, event["date"].as_str()?)))
+        .filter(|&(_, day)| day >= today.as_str())
+        .min_by_key(|&(_, day)| day)
+    {
+        return Some((event, None, Some(day.into())));
+    }
+
+    resets()
+        .filter(|event| event["effective_at"].is_null())
+        .filter_map(|event| Some((event, parse_expiry_ms(&event["announced_at"])?)))
+        .filter(|&(_, timestamp)| recent(timestamp, now))
+        .max_by_key(|&(_, timestamp)| timestamp)
+        .map(|(event, _)| (event, None, None))
+}
+
+fn parse_feed(body: &Value, now: u64) -> TiboSnapshot {
+    let Some(events) = body["events"].as_array() else {
         return TiboSnapshot {
-            ok: false,
-            error: Some(format!("HTTP {}", resp.status())),
-            fetched_at_ms: now_ms(),
+            error: Some("官宣数据缺少事件列表".into()),
+            fetched_at_ms: now,
             ..Default::default()
         };
-    }
-    let body: Value = match resp.json().await {
-        Ok(v) => v,
-        Err(e) => {
-            return TiboSnapshot {
-                ok: false,
-                error: Some(format!("解析失败: {e}")),
-                fetched_at_ms: now_ms(),
-                ..Default::default()
-            }
-        }
     };
 
-    let today = today_utc();
-    let stale = body.get("stale").and_then(Value::as_bool).unwrap_or(false);
-    let signal_summary = body
-        .get("signal")
-        .and_then(|s| s.get("summary"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
+    let mut snapshot = TiboSnapshot {
+        ok: true,
+        stale: body["stale"].as_bool().unwrap_or(false),
+        signal_summary: summary(&body["signal"], "summary"),
+        fetched_at_ms: now,
+        ..Default::default()
+    };
 
-    match pick_next_reset(&body, &today) {
-        Some(e) => {
-            let full = e
-                .get("date")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            TiboSnapshot {
-                ok: true,
-                error: None,
-                next_date: Some(full.get(5..).unwrap_or("").to_string()),
-                next_date_full: Some(full),
-                summary: e
-                    .get("summary")
-                    .and_then(Value::as_str)
-                    .map(|s| s.chars().take(160).collect()),
-                url: e.get("url").and_then(Value::as_str).map(str::to_string),
-                announced_at: e
-                    .get("announced_at")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-                confidence: e.get("confidence").and_then(Value::as_str).map(str::to_string),
-                preview_note: None,
-                signal_summary,
-                stale,
-                fetched_at_ms: now_ms(),
-            }
-        }
-        None => {
-            // 无确定事件时的预告回退：找最新的"重置相关"帖（reset_related lane），
-            // 其文本含"未来重置"预告字样（如 next two days will be resets）则显示预告。
-            // 这类帖子未经确证（explicit_reset_claim=false），所以用 preview 语义展示。
+    if let Some((event, effective_at_ms, date)) = next_reset(events, now) {
+        snapshot.next_date = date
+            .as_deref()
+            .and_then(|date| date.get(5..))
+            .map(str::to_owned);
+        snapshot.next_date_full = date;
+        snapshot.effective_at_ms = effective_at_ms;
+        snapshot.summary = summary(event, "summary");
+        snapshot.url = event["url"].as_str().map(str::to_owned);
+        snapshot.announced_at = event["announced_at"].as_str().map(str::to_owned);
+        snapshot.confidence = event["confidence"].as_str().map(str::to_owned);
+    } else {
+        let preview_event = events
+            .iter()
+            .filter(|event| {
+                event["type"].as_str() == Some("reset") && event["preview"].as_bool() == Some(true)
+            })
+            .filter_map(|event| Some((event, parse_expiry_ms(&event["announced_at"])?)))
+            .filter(|&(_, ts)| recent(ts, now))
+            .max_by_key(|&(_, ts)| ts)
+            .map(|(event, _)| (event, "summary"));
+        let preview_tweet = || {
             const HINTS: &[&str] = &[
                 "will be resets",
-                "is a reset",
                 "resets tomorrow",
                 "reset tomorrow",
                 "resets today",
                 "reset today",
-                "banked",
             ];
-            let preview = body
-                .get("tweets")
-                .and_then(Value::as_array)
-                .and_then(|tweets| {
-                    tweets.iter().find(|t| {
-                        t.get("tibo_lane").and_then(Value::as_str) == Some("reset_related")
-                            && t.get("explicit_reset_claim").and_then(Value::as_bool) != Some(true)
-                            && t.get("text")
-                                .and_then(Value::as_str)
-                                .map(|s| HINTS.iter().any(|h| s.to_ascii_lowercase().contains(h)))
-                                .unwrap_or(false)
-                    })
+            body["tweets"]
+                .as_array()?
+                .iter()
+                .filter(|tweet| {
+                    tweet["tibo_lane"].as_str() == Some("reset_related")
+                        && tweet["explicit_reset_claim"].as_bool() != Some(true)
+                        && tweet["text"].as_str().is_some_and(|text| {
+                            let text = text.to_ascii_lowercase();
+                            HINTS.iter().any(|hint| text.contains(hint))
+                        })
                 })
-                .map(|t| {
-                    let summary = t
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .map(|s| s.chars().take(160).collect::<String>());
-                    (t.get("url").and_then(Value::as_str).map(str::to_string), summary)
-                });
-            let (url, summary) = match preview {
-                Some((u, s)) => (u, s),
-                None => (None, None),
-            };
-            TiboSnapshot {
-                ok: true,
-                error: None,
-                next_date: None,
-                next_date_full: None,
-                // 有预告帖时用它的摘要占位（前端据此显示"预告：1-2 天内"而非"无计划"）
-                preview_note: url.as_ref().map(|_| "Tibo 预告近期将重置（未给出确切时间）".to_string()),
-                summary,
-                url,
-                announced_at: None,
-                confidence: Some("preview".into()),
-                signal_summary,
-                stale,
-                fetched_at_ms: now_ms(),
-            }
+                .filter_map(|tweet| Some((tweet, parse_expiry_ms(&tweet["at"])?)))
+                .filter(|&(_, ts)| recent(ts, now))
+                .max_by_key(|&(_, ts)| ts)
+                .map(|(tweet, _)| (tweet, "text"))
+        };
+        if let Some((record, key)) = preview_event.or_else(preview_tweet) {
+            snapshot.preview_note = Some("Tibo 预告近期将重置".into());
+            snapshot.summary = summary(record, key);
+            snapshot.url = record["url"].as_str().map(str::to_owned);
+            snapshot.confidence = Some("preview".into());
         }
+    }
+
+    snapshot
+}
+
+pub async fn poll_once(client: &reqwest::Client) -> TiboSnapshot {
+    let result = async {
+        let response = client
+            .get(FEED_URL)
+            .header("Accept", "application/json")
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .map_err(|error| format!("请求失败: {error}"))?;
+        if !response.status().is_success() {
+            return Err(format!("HTTP {}", response.status()));
+        }
+        response
+            .json::<Value>()
+            .await
+            .map_err(|error| format!("解析失败: {error}"))
+    }
+    .await;
+    let now = now_ms();
+    match result {
+        Ok(body) => parse_feed(&body, now),
+        Err(error) => TiboSnapshot {
+            error: Some(error),
+            fetched_at_ms: now,
+            ..Default::default()
+        },
     }
 }
 
@@ -208,31 +189,67 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    const NOW: u64 = 1_796_126_400_000; // 2026-12-01 12:00 UTC
+
     #[test]
-    fn picks_nearest_future_reset() {
-        let body = json!({
-            "events": [
-                {"type":"reset","date":"2026-11-05","summary":"far"},
-                {"type":"feature","date":"2026-11-01","summary":"not a reset"},
-                {"type":"reset","date":"2026-10-31","summary":"today"},
-                {"type":"reset","date":"2026-10-20","summary":"past"}
-            ]
-        });
-        let picked = pick_next_reset(&body, "2026-10-31").unwrap();
-        assert_eq!(picked.get("summary").unwrap(), "today");
+    fn published_date_does_not_create_a_countdown() {
+        let feed = json!({"events": [
+            {"type":"credits","date":"2026-12-01","effective_at":"2026-12-01T14:00:00Z"},
+            {"type":"reset","date":"2026-12-01","announced_at":"2026-12-01T06:13:50Z",
+             "time_kind":"announcement / confirmation time","summary":"Global reset tomorrow around 4pm PST"}
+        ]});
+        let snapshot = parse_feed(&feed, NOW);
+        assert!(snapshot.ok);
+        assert_eq!(snapshot.effective_at_ms, None);
+        assert_eq!(snapshot.next_date_full, None);
+        assert_eq!(
+            snapshot.summary.as_deref(),
+            Some("Global reset tomorrow around 4pm PST")
+        );
     }
 
     #[test]
-    fn none_when_all_past() {
-        let body = json!({
-            "events": [{"type":"reset","date":"2026-10-20","summary":"past"}]
-        });
-        assert!(pick_next_reset(&body, "2026-10-31").is_none());
+    fn picks_nearest_explicit_upcoming_time_even_if_it_was_announced_earlier() {
+        let feed = json!({"events": [
+            {"type":"reset","date":"2026-11-25","effective_at":"2026-12-02T10:00:00Z"},
+            {"type":"reset","date":"2026-11-24","effective_at":"2026-12-01T15:00:00Z","summary":"nearest"},
+            {"type":"reset","date":"2026-12-01","effective_at":"2026-12-01T11:00:00Z"}
+        ]});
+        let snapshot = parse_feed(&feed, NOW);
+        assert_eq!(
+            snapshot.effective_at_ms,
+            parse_expiry_ms(&json!("2026-12-01T15:00:00Z"))
+        );
+        assert_eq!(snapshot.summary.as_deref(), Some("nearest"));
     }
 
     #[test]
-    fn civil_roundtrip() {
-        assert_eq!(civil_from_days(0), "1970-01-01");
-        assert_eq!(civil_from_days(20_000), "2024-10-04");
+    fn older_feed_dates_are_displayed_without_an_invented_time() {
+        let feed = json!({"events": [
+            {"type":"reset","date":"2026-12-03"},
+            {"type":"reset","date":"2026-11-25"},
+            {"type":"reset","date":"2026-12-02"}
+        ]});
+        let snapshot = parse_feed(&feed, NOW);
+        assert_eq!(snapshot.next_date_full.as_deref(), Some("2026-12-02"));
+        assert_eq!(snapshot.effective_at_ms, None);
+    }
+
+    #[test]
+    fn previews_ignore_old_posts_and_banked_only_posts() {
+        let feed = json!({"events": [], "tweets": [
+            {"tibo_lane":"reset_related","at":"2026-11-25T10:30:00Z","text":"reset tomorrow"},
+            {"tibo_lane":"reset_related","at":"2026-12-01T10:30:00Z","text":"The banked credits are here"}
+        ]});
+        assert!(parse_feed(&feed, NOW).preview_note.is_none());
+        let today = json!({"events":[],"tweets":[
+            {"tibo_lane":"reset_related","at":"2026-12-01T10:30:00Z","text":"resets tomorrow"}
+        ]});
+        assert!(parse_feed(&today, NOW).preview_note.is_some());
+    }
+
+    #[test]
+    fn malformed_feed_is_reported_as_an_error() {
+        assert!(!parse_feed(&json!({"events": null}), NOW).ok);
     }
 }

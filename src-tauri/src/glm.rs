@@ -216,15 +216,15 @@ fn reset_card_expiry(value: &Value) -> Option<u64> {
     parse_expiry_ms(value).or_else(|| {
         // GLM 的无偏移 expireTime 以北京时间返回。
         let text = value.as_str()?.trim().replace('T', " ");
-        let format = time::format_description::parse_borrowed::<2>(
-            "[year]-[month]-[day] [hour]:[minute]:[second]",
-        )
-        .ok()?;
+        let format = if text.contains('.') {
+            "[year]-[month]-[day] [hour]:[minute]:[second].[subsecond]"
+        } else {
+            "[year]-[month]-[day] [hour]:[minute]:[second]"
+        };
+        let format = time::format_description::parse_borrowed::<2>(format).ok()?;
         let local = time::PrimitiveDateTime::parse(&text, &format).ok()?;
         let beijing = time::UtcOffset::from_hms(8, 0, 0).ok()?;
-        u64::try_from(local.assume_offset(beijing).unix_timestamp())
-            .ok()?
-            .checked_mul(1000)
+        u64::try_from(local.assume_offset(beijing).unix_timestamp_nanos() / 1_000_000).ok()
     })
 }
 
@@ -406,6 +406,16 @@ mod tests {
                 ("weekly:unknown", "周重置卡", None),
             ]
         );
+    }
+
+    #[test]
+    fn beijing_reset_card_expiry_preserves_milliseconds() {
+        let body = json!({"code": 200, "data": {"weekResets": [
+            {"recordId": 1, "available": true, "expireTime": "2027-01-15T16:00:00.250"}
+        ]}});
+        let cards = parse_reset_cards(&body, 1_800_000_000_000).unwrap();
+        assert_eq!(cards[0].expires_at_ms, Some(1_800_000_000_250));
+        assert!(parse_reset_cards(&body, 1_800_000_000_251).unwrap().is_empty());
     }
 
     #[test]

@@ -269,7 +269,7 @@ fn parse_reset_cards(body: &Value) -> Result<Vec<ResetCard>, String> {
             expires_at_ms: row.get("expires_at").and_then(parse_expiry_ms),
         });
     }
-    if cards.is_empty() && count.is_some_and(|count| count > 0) {
+    if count.is_some_and(|count| count > cards.len() as u64) {
         return Err("Codex 未返回可用重置卡的明细".into());
     }
     Ok(cards)
@@ -463,6 +463,10 @@ mod tests {
     fn reset_card_count_without_details_is_not_reported_as_empty() {
         assert!(parse_reset_cards(&json!({"available_count": 2})).is_err());
         assert!(parse_reset_cards(&json!({"available_count": 2, "credits": []})).is_err());
+        assert!(parse_reset_cards(&json!({
+            "available_count": 2,
+            "credits": [{"id":"one","status":"available"}]
+        })).is_err());
         assert!(parse_reset_cards(&json!({"available_count": 0})).unwrap().is_empty());
     }
 

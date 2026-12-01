@@ -6,7 +6,7 @@ mod servers;
 mod tibo;
 mod updater;
 
-use config::{AppConfig, AppState, ServerConfig};
+use config::{AppConfig, AppState, MonitorSnapshots, ServerConfig};
 use serde::Serialize;
 use std::path::PathBuf;
 use tauri::{
@@ -20,6 +20,11 @@ const WIN_LABEL: &str = "main";
 #[tauri::command]
 fn get_config(state: tauri::State<AppState>) -> AppConfig {
     state.current_config()
+}
+
+#[tauri::command]
+fn get_monitor_snapshots(state: tauri::State<AppState>) -> MonitorSnapshots {
+    state.current_monitor_snapshots()
 }
 
 #[tauri::command]
@@ -39,6 +44,16 @@ mod tests {
     use super::*;
 
     /// 复刻前端 save_config 的 IPC 载荷：get_config 输出 + 用户改动 → 反序列化
+    #[test]
+    fn fast_poll_results_remain_available_after_startup() {
+        let state = AppState::new(AppConfig::default());
+        state.monitor_snapshots.lock().unwrap().glm = Some(glm::QuotaSnapshot {
+            fetched_at_ms: 17,
+            ..Default::default()
+        });
+        assert_eq!(state.current_monitor_snapshots().glm.unwrap().fetched_at_ms, 17);
+    }
+
     #[test]
     fn frontend_save_payload_deserializes() {
         let raw = r#"{
@@ -195,10 +210,14 @@ fn find_codex_on_path() -> bool {
     })
 }
 
-/// 收起模式固定两行：上行大模型徽章、下行服务器小图标条
+/// 初始化和切换收起态时使用相同高度，避免重置卡行被裁切。
 fn apply_window_size(app: &AppHandle, collapsed: bool) {
-    let _ = app;
-    let (w, h) = if collapsed { (400.0, 62.0) } else { (340.0, 560.0) };
+    let (w, h) = if collapsed {
+        let has_servers = !app.state::<AppState>().current_config().servers.is_empty();
+        (400.0, if has_servers { 80.0 } else { 54.0 })
+    } else {
+        (340.0, 560.0)
+    };
     if let Some(win) = app.get_webview_window(WIN_LABEL) {
         // Windows 上 resizable=false 可能锁死程序化 set_size，先临时解锁
         let _ = win.set_resizable(true);
@@ -290,6 +309,7 @@ fn spawn_glm_loop(app: AppHandle) {
                 (cfg.glm.base_url, cfg.glm.api_key, cfg.refresh_glm_secs)
             };
             let snapshot = glm::poll_once(&state.client, &base, manual.as_deref()).await;
+            state.monitor_snapshots.lock().unwrap().glm = Some(snapshot.clone());
             let _ = app.emit("glm-update", &snapshot);
             tokio::select! {
                 _ = tokio::time::sleep(std::time::Duration::from_secs(secs)) => {}
@@ -313,9 +333,11 @@ fn spawn_gpt_loop(app: AppHandle) {
             };
             let client = gpt::pick_client(&state.gpt_proxy_client, &state.direct_client).clone();
             let snapshot = gpt::poll_once(&client, token.as_deref(), account.as_deref()).await;
+            state.monitor_snapshots.lock().unwrap().gpt = Some(snapshot.clone());
             let _ = app.emit("gpt-update", &snapshot);
             // Tibo 重置官宣追踪：同一节拍轮询（codex-reset.com 公共源）
             let tibo_snapshot = tibo::poll_once(&client).await;
+            state.monitor_snapshots.lock().unwrap().tibo = Some(tibo_snapshot.clone());
             let _ = app.emit("tibo-update", &tibo_snapshot);
             tokio::select! {
                 _ = tokio::time::sleep(std::time::Duration::from_secs(secs)) => {}
@@ -435,9 +457,8 @@ pub fn run() {
                 if let Some((x, y)) = *state.pos.lock().unwrap() {
                     let _ = win.set_position(PhysicalPosition::new(x, y));
                 }
-                let (w, h) = if start_collapsed { (400.0, 40.0) } else { (340.0, 560.0) };
-                let _ = win.set_size(tauri::LogicalSize::new(w, h));
             }
+            apply_window_size(app.handle(), start_collapsed);
 
             let handle = app.handle().clone();
             setup_tray(&handle)?;
@@ -448,6 +469,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_config,
+            get_monitor_snapshots,
             save_config,
             set_collapsed,
             set_opacity,

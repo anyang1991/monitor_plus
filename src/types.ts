@@ -107,6 +107,7 @@ export interface TiboSnapshot {
   error: string | null;
   next_date: string | null;
   next_date_full: string | null;
+  effective_at_ms: number | null;
   summary: string | null;
   url: string | null;
   announced_at: string | null;

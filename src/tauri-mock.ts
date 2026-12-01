@@ -147,6 +147,15 @@ if (!w.__TAURI_INTERNALS__) {
     }
   }
 
+  w.__TAURI_EVENT_PLUGIN_INTERNALS__ = {
+    unregisterListener(event: string, handler: number) {
+      const remaining = eventHandlers.get(event)?.filter((id) => id !== handler);
+      if (remaining?.length) eventHandlers.set(event, remaining);
+      else eventHandlers.delete(event);
+      delete w["_" + handler];
+    },
+  };
+
   w.__TAURI_INTERNALS__ = {
     metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } },
     transformCallback(cb: (e: unknown) => void) {
@@ -158,6 +167,8 @@ if (!w.__TAURI_INTERNALS__) {
       switch (cmd) {
         case "get_config":
           return mockConfig;
+        case "get_monitor_snapshots":
+          return { glm: mockGlmUpdate(), gpt: mockGptUpdate(), tibo: mockTiboUpdate() };
         case "plugin:event|listen": {
           const { event, handler } = args as { event: string; handler: number };
           const list = eventHandlers.get(event) ?? [];
@@ -229,7 +240,7 @@ if (!w.__TAURI_INTERNALS__) {
   // 模拟 Rust 端 apply_window_size：收起固定两行 400x62，展开 340x560
   const applyPreviewSize = () => {
     document.body.style.width = mockConfig.collapsed ? "400px" : "340px";
-    document.body.style.height = mockConfig.collapsed ? "62px" : "560px";
+    document.body.style.height = mockConfig.collapsed ? (mockConfig.servers.length ? "80px" : "54px") : "560px";
   };
   applyPreviewSize();
 
@@ -238,8 +249,9 @@ if (!w.__TAURI_INTERNALS__) {
       ok: true,
       error: null,
       preview_note: null,
-      next_date: "11-02",
-      next_date_full: "2026-11-02",
+      next_date: null,
+      next_date_full: null,
+      effective_at_ms: null,
       summary: "Day 26/ Next two days will be resets… banked… do with this what you may",
       url: "https://x.com/thsottiaux/status/2116405414921384099",
       announced_at: new Date().toISOString(),
