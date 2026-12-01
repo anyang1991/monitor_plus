@@ -1,6 +1,6 @@
 [package]
 name = "monitor-plus"
-version = "0.3.1"
+version = "0.3.2"
 description = "GLM Coding Plan & server CPU/GPU floating monitor widget"
 authors = ["Monitor Plus Contributors"]
 license = "MIT"
@@ -27,6 +27,7 @@ sha2 = "0.10"
 base64 = { version = "0.22", features = ["std"] }
 dirs = "6"
 whoami = "1"
+time = { version = "0.3", features = ["parsing"] }
 
 [dev-dependencies]
 rand = "0.8"

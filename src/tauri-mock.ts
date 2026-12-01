@@ -45,6 +45,14 @@ if (!w.__TAURI_INTERNALS__) {
         window_secs: 604800,
       },
       credits_balance: null,
+      cards: {
+        cards: [
+          { id: "codex-event", label: "活动重置卡", expires_at_ms: now + 20_000 },
+          { id: "codex-account", label: "账户重置卡", expires_at_ms: now + 9_460_000 },
+          { id: "codex-expired", label: "账户重置卡", expires_at_ms: now - 60_000 },
+        ],
+        error: null,
+      },
       fetched_at_ms: Date.now(),
     };
   }
@@ -82,6 +90,14 @@ if (!w.__TAURI_INTERNALS__) {
         details: { "search-prime": 3955, "web-reader": 45 },
       },
       key_source: "zcode",
+      cards: {
+        cards: [
+          { id: "glm-renewal-2", label: "续费重置卡", expires_at_ms: now + 186_320_000 },
+          { id: "glm-renewal-1", label: "续费重置卡", expires_at_ms: now + 45_870_000 },
+          { id: "glm-event", label: "活动重置卡", expires_at_ms: null },
+        ],
+        error: null,
+      },
       fetched_at_ms: Date.now(),
     };
   }

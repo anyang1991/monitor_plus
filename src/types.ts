@@ -7,6 +7,17 @@ export interface LimitEntry {
   details: Record<string, number>;
 }
 
+export interface ResetCard {
+  id: string;
+  label: string;
+  expires_at_ms: number | null;
+}
+
+export interface ResetCardsSnapshot {
+  cards: ResetCard[];
+  error: string | null;
+}
+
 export interface QuotaSnapshot {
   ok: boolean;
   error: string | null;
@@ -15,6 +26,7 @@ export interface QuotaSnapshot {
   weekly: LimitEntry | null;
   mcp: LimitEntry | null;
   key_source: string | null;
+  cards: ResetCardsSnapshot;
   fetched_at_ms: number;
 }
 
@@ -73,6 +85,7 @@ export interface GptSnapshot {
   five_hour: GptWindowUsage | null;
   weekly: GptWindowUsage | null;
   credits_balance: string | null;
+  cards: ResetCardsSnapshot;
   fetched_at_ms: number;
 }
 

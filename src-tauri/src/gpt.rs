@@ -1,9 +1,11 @@
+use crate::reset_cards::{ResetCard, ResetCardsSnapshot, parse_expiry_ms};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::time::Duration;
 
 const USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
+const RESET_CARDS_URL: &str = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits";
 const CODEX_AUTH_FILE: &str = ".codex/auth.json";
 
 /// chatgpt.com 直连不可达，固定走本机代理端口（个人自用，写死）
@@ -64,6 +66,8 @@ pub struct GptSnapshot {
     pub five_hour: Option<WindowUsage>,
     pub weekly: Option<WindowUsage>,
     pub credits_balance: Option<String>,
+    #[serde(default)]
+    pub cards: ResetCardsSnapshot,
     pub fetched_at_ms: u64,
 }
 
@@ -193,22 +197,94 @@ fn plan_label(plan_type: &str) -> String {
     }
 }
 
+fn codex_get(
+    client: &reqwest::Client,
+    url: &str,
+    token: &str,
+    account_id: Option<&str>,
+) -> reqwest::RequestBuilder {
+    let mut request = client
+        .get(url)
+        .bearer_auth(token)
+        .header("User-Agent", "codex-cli")
+        .header("Accept", "application/json")
+        .timeout(Duration::from_secs(10));
+    if let Some(account) = account_id.map(str::trim).filter(|s| !s.is_empty()) {
+        request = request.header("ChatGPT-Account-Id", account);
+    }
+    request
+}
+
+async fn fetch_reset_cards(
+    client: &reqwest::Client,
+    token: &str,
+    account_id: Option<&str>,
+) -> Result<Vec<ResetCard>, String> {
+    let response = codex_get(client, RESET_CARDS_URL, token, account_id)
+        .send()
+        .await
+        .map_err(|e| format!("重置卡请求失败: {e}"))?;
+    let status = response.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err("Codex 登录已过期，请重新登录后刷新".into());
+    }
+    if !status.is_success() {
+        return Err(format!("重置卡接口返回 HTTP {status}"));
+    }
+    let body = response
+        .json::<Value>()
+        .await
+        .map_err(|_| "无法解析 Codex 重置卡响应".to_string())?;
+    parse_reset_cards(&body)
+}
+
+fn parse_reset_cards(body: &Value) -> Result<Vec<ResetCard>, String> {
+    let count = body.get("available_count").and_then(Value::as_u64);
+    let Some(rows) = body.get("credits").and_then(Value::as_array) else {
+        return if count == Some(0) && body.get("credits").is_none_or(Value::is_null) {
+            Ok(Vec::new())
+        } else {
+            Err("Codex 未返回重置卡明细".into())
+        };
+    };
+    let mut cards = Vec::new();
+    for row in rows {
+        if row.get("status").and_then(Value::as_str) != Some("available") {
+            continue;
+        }
+        let id = row
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .ok_or("Codex 重置卡缺少标识")?;
+        let label = row
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .unwrap_or("预存重置");
+        cards.push(ResetCard {
+            id: id.into(),
+            label: label.into(),
+            expires_at_ms: row.get("expires_at").and_then(parse_expiry_ms),
+        });
+    }
+    if cards.is_empty() && count.is_some_and(|count| count > 0) {
+        return Err("Codex 未返回可用重置卡的明细".into());
+    }
+    Ok(cards)
+}
+
 /// 拉取一次 Codex 订阅限额
 pub async fn fetch_usage(
     client: &reqwest::Client,
     token: &str,
     account_id: Option<&str>,
 ) -> Result<GptSnapshot, String> {
-    let mut req = client
-        .get(USAGE_URL)
-        .header("Authorization", format!("Bearer {token}"))
-        .header("User-Agent", "codex-cli")
-        .header("Accept", "application/json")
-        .timeout(Duration::from_secs(10));
-    if let Some(a) = account_id.map(str::trim).filter(|s| !s.is_empty()) {
-        req = req.header("ChatGPT-Account-Id", a);
-    }
-    let resp = req.send().await.map_err(|e| format!("请求失败: {e}"))?;
+    let resp = codex_get(client, USAGE_URL, token, account_id)
+        .send()
+        .await
+        .map_err(|e| format!("请求失败: {e}"))?;
     let status = resp.status();
     let body: Value = resp.json().await.map_err(|e| format!("响应解析失败: {e}"))?;
     if status == reqwest::StatusCode::UNAUTHORIZED {
@@ -285,6 +361,7 @@ pub async fn fetch_usage(
         key_source: None,
         plan,
         plan_debug,
+        cards: ResetCardsSnapshot::default(),
         five_hour,
         weekly,
         credits_balance,
@@ -332,20 +409,19 @@ pub async fn poll_once(
             }
         },
     };
-    match fetch_usage(client, &token, account.as_deref()).await {
-        Ok(mut snap) => {
-            snap.key_source = Some(source.into());
-            snap
-        }
-        Err(e) => GptSnapshot {
-            ok: false,
-            configured: true,
-            error: Some(e),
-            key_source: Some(source.into()),
-            fetched_at_ms: now_ms(),
-            ..Default::default()
-        },
-    }
+    let (usage, cards) = tokio::join!(
+        fetch_usage(client, &token, account.as_deref()),
+        fetch_reset_cards(client, &token, account.as_deref()),
+    );
+    let mut snapshot = usage.unwrap_or_else(|error| GptSnapshot {
+        configured: true,
+        error: Some(error),
+        fetched_at_ms: now_ms(),
+        ..Default::default()
+    });
+    snapshot.key_source = Some(source.into());
+    snapshot.cards = cards.into();
+    snapshot
 }
 
 fn now_ms() -> u64 {
@@ -359,6 +435,36 @@ fn now_ms() -> u64 {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn reset_cards_keep_available_credits_and_their_own_expiry() {
+        let body = json!({
+            "available_count": 3,
+            "credits": [
+                {"id": "weekly", "status": "available", "title": "Weekly reset",
+                 "expires_at": "2027-01-03T08:00:00+08:00"},
+                {"id": "used", "status": "redeemed", "expires_at": "2027-01-02T00:00:00Z"},
+                {"id": "expired", "status": "expired", "expires_at": 1798848000},
+                {"id": "unknown", "status": "available", "expires_at": null},
+                {"id": "full", "status": "available", "expires_at": "1798934400"}
+            ]
+        });
+        let cards = parse_reset_cards(&body).unwrap();
+        assert_eq!(cards.len(), 3);
+        assert_eq!(cards[0].id, "weekly");
+        assert_eq!(cards[0].label, "Weekly reset");
+        assert_eq!(cards[0].expires_at_ms, Some(1798934400000));
+        assert_eq!(cards[1].label, "预存重置");
+        assert_eq!(cards[1].expires_at_ms, None);
+        assert_eq!(cards[2].expires_at_ms, cards[0].expires_at_ms);
+    }
+
+    #[test]
+    fn reset_card_count_without_details_is_not_reported_as_empty() {
+        assert!(parse_reset_cards(&json!({"available_count": 2})).is_err());
+        assert!(parse_reset_cards(&json!({"available_count": 2, "credits": []})).is_err());
+        assert!(parse_reset_cards(&json!({"available_count": 0})).unwrap().is_empty());
+    }
 
     #[test]
     fn classify_windows_by_seconds() {

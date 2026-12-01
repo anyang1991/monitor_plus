@@ -7,18 +7,18 @@ const props = defineProps<{ snap: GptSnapshot | null; tibo: TiboSnapshot | null 
 const resetRow = computed(() => {
   const t = props.tibo;
   if (!t) return null;
-  if (!t.ok) return { label: "Tibo 重置官宣", value: t.error ?? "获取中…", err: true, tip: t.error ?? "" };
+  if (!t.ok) return { label: "X 官宣重置", value: t.error ?? "获取中…", err: true, tip: t.error ?? "" };
   // 预告回退：无确定日期但 Tibo 预告了近期重置（与收起条一致）
   if (!t.next_date_full && t.preview_note) {
     return {
-      label: "下次重置",
+      label: "X 官宣重置",
       value: "预告 1-2 天内",
       err: false,
       color: "#e6a23c",
       tip: `${t.preview_note}\n${t.summary ?? ""}`,
     };
   }
-  if (!t.next_date_full) return { label: "下次重置", value: "无计划", err: false, tip: "Tibo 尚未官宣下一次重置" };
+  if (!t.next_date_full) return { label: "X 官宣重置", value: "无计划", err: false, tip: "Tibo 尚未官宣下一次重置" };
   // 倒计时到该日期结束（UTC，近似 PT 当天结束）
   const target = Date.parse(t.next_date_full + "T23:59:59Z");
   const diff = target - now.value;
@@ -31,7 +31,7 @@ const resetRow = computed(() => {
     else value = `还有 ${Math.max(1, Math.round(diff / 60000))} 分钟`;
   }
   return {
-    label: "下次重置",
+    label: "X 官宣重置",
     value,
     err: false,
     tip: `Tibo 官宣重置日 ${t.next_date_full}`,

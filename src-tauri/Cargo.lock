@@ -2208,7 +2208,7 @@ dependencies = [
 
 [[package]]
 name = "monitor-plus"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -2222,6 +2222,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-autostart",
  "tauri-plugin-opener",
+ "time",
  "tokio",
  "whoami",
 ]

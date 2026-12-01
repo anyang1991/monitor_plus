@@ -1,3 +1,4 @@
+use crate::reset_cards::{ResetCard, parse_expiry_ms};
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -9,6 +10,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 const QUOTA_PATH: &str = "/api/monitor/usage/quota/limit";
+const RESET_CARDS_PATH: &str = "/api/biz/customer-package-reset/list?targetType=PERSONAL";
 const CRED_FILE: &str = ".zcode/v2/credentials.json";
 const ENC_PREFIX: &str = "enc:v1:";
 
@@ -33,6 +35,8 @@ pub struct QuotaSnapshot {
     pub mcp: Option<LimitEntry>,
     pub key_source: Option<String>,
     pub fetched_at_ms: u64,
+    #[serde(default)]
+    pub cards: crate::reset_cards::ResetCardsSnapshot,
 }
 
 /// node os.platform() 的取值，ZCode 凭据派生密钥里用到
@@ -204,10 +208,113 @@ pub async fn fetch_quota(
         mcp,
         key_source: None,
         fetched_at_ms: now_ms(),
+        cards: Default::default(),
     })
 }
 
-/// 解析 key + 拉取配额，任何失败都产出带 error 的快照（前端展示用）
+fn reset_card_expiry(value: &Value) -> Option<u64> {
+    parse_expiry_ms(value).or_else(|| {
+        // GLM 的无偏移 expireTime 以北京时间返回。
+        let text = value.as_str()?.trim().replace('T', " ");
+        let format = time::format_description::parse_borrowed::<2>(
+            "[year]-[month]-[day] [hour]:[minute]:[second]",
+        )
+        .ok()?;
+        let local = time::PrimitiveDateTime::parse(&text, &format).ok()?;
+        let beijing = time::UtcOffset::from_hms(8, 0, 0).ok()?;
+        u64::try_from(local.assume_offset(beijing).unix_timestamp())
+            .ok()?
+            .checked_mul(1000)
+    })
+}
+
+fn parse_reset_cards(body: &Value, now: u64) -> Result<Vec<ResetCard>, String> {
+    let success = body["success"].as_bool();
+    let code = body.get("code").filter(|code| !code.is_null());
+    let code_ok = code.is_some_and(|code| {
+        matches!(code.as_u64(), Some(0 | 200)) || matches!(code.as_str(), Some("0" | "200"))
+    });
+    if success == Some(false) || (!code_ok && (code.is_some() || success != Some(true))) {
+        let message = body["msg"].as_str().unwrap_or("未知错误");
+        let code = code.map_or_else(|| "未知".into(), Value::to_string);
+        return Err(format!("重置卡接口返回错误 (code {code}): {message}"));
+    }
+
+    let mut cards = Vec::new();
+    let data = &body["data"];
+    if data.is_null() {
+        return Ok(cards);
+    }
+    if !data.is_object() {
+        return Err("重置卡响应中的 data 不是对象".into());
+    }
+    for (field, kind, label) in [
+        ("fiveHourResets", "five-hour", "5 小时重置卡"),
+        ("weekResets", "weekly", "周重置卡"),
+    ] {
+        let entries = &data[field];
+        if entries.is_null() {
+            continue;
+        }
+        let entries = entries
+            .as_array()
+            .ok_or_else(|| format!("重置卡响应中的 {field} 不是数组"))?;
+        for (index, entry) in entries.iter().enumerate() {
+            if entry["available"].as_bool() != Some(true) {
+                continue;
+            }
+            let expires_at_ms = reset_card_expiry(&entry["expireTime"]);
+            if expires_at_ms.is_some_and(|expiry| expiry <= now) {
+                continue;
+            }
+            let record = &entry["recordId"];
+            let id = record
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+                .or_else(|| record.as_u64().map(|id| id.to_string()))
+                .unwrap_or_else(|| format!("index:{index}"));
+            cards.push(ResetCard {
+                id: format!("{kind}:{id}"),
+                label: label.to_owned(),
+                expires_at_ms,
+            });
+        }
+    }
+    cards.sort_by_key(|card| card.expires_at_ms.unwrap_or(u64::MAX));
+    Ok(cards)
+}
+
+fn reset_cards_url(base_url: &str) -> Result<reqwest::Url, String> {
+    reqwest::Url::parse(base_url)
+        .and_then(|base| base.join(RESET_CARDS_PATH))
+        .map_err(|e| format!("重置卡地址无效: {e}"))
+}
+
+async fn fetch_reset_cards(
+    client: &reqwest::Client,
+    base_url: &str,
+    key: &str,
+) -> Result<Vec<ResetCard>, String> {
+    let response = client
+        .get(reset_cards_url(base_url)?)
+        .header("Authorization", key)
+        .header("Accept", "application/json")
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .map_err(|e| format!("重置卡请求失败: {e}"))?;
+    if !response.status().is_success() {
+        return Err(format!("重置卡请求失败 (HTTP {})", response.status()));
+    }
+    let body = response
+        .json()
+        .await
+        .map_err(|e| format!("重置卡响应解析失败: {e}"))?;
+    parse_reset_cards(&body, now_ms())
+}
+
+/// 使用同一套餐 API key 并行拉取，用量和重置卡各自报告错误。
 pub async fn poll_once(
     client: &reqwest::Client,
     base_url: &str,
@@ -218,26 +325,30 @@ pub async fn poll_once(
         Err(e) => {
             return QuotaSnapshot {
                 ok: false,
+                cards: Err(e.clone()).into(),
                 error: Some(e),
                 key_source: None,
                 fetched_at_ms: now_ms(),
                 ..Default::default()
-            }
+            };
         }
     };
-    match fetch_quota(client, base_url, &key).await {
-        Ok(mut snap) => {
-            snap.key_source = Some(source.to_string());
-            snap
-        }
+    let (quota, cards) = tokio::join!(
+        fetch_quota(client, base_url, &key),
+        fetch_reset_cards(client, base_url, &key),
+    );
+    let mut snapshot = match quota {
+        Ok(snapshot) => snapshot,
         Err(e) => QuotaSnapshot {
             ok: false,
             error: Some(e),
-            key_source: Some(source.to_string()),
             fetched_at_ms: now_ms(),
             ..Default::default()
         },
-    }
+    };
+    snapshot.key_source = Some(source.to_string());
+    snapshot.cards = cards.into();
+    snapshot
 }
 
 fn now_ms() -> u64 {
@@ -250,6 +361,173 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn reset_cards_keep_available_unexpired_cards_in_expiry_order() {
+        let body = json!({"code": 200, "success": true, "data": {
+            "lastFiveHourResetTime": "2027-01-15 15:59:00",
+            "fiveHourResets": [
+                {"recordId": 9007199254740993u64, "available": true, "expireTime": "2027-01-15 16:00:00"},
+                {"recordId": 2, "available": false, "expireTime": "2027-01-15 17:00:00"},
+                {"recordId": 3, "available": true, "expireTime": 1799999998u64},
+                {"recordId": 4, "available": true, "expireTime": 1799999999000u64},
+                {"recordId": 5, "available": true}
+            ],
+            "weekResets": [
+                {"recordId": "9007199254740993", "available": true, "expireTime": 1800000001u64},
+                {"recordId": "millis", "available": true, "expireTime": "1800000002000"},
+                {"recordId": "offset", "available": true, "expireTime": "2027-01-15T09:00:03+01:00"},
+                {"recordId": "unknown", "available": true, "expireTime": "2027-01-32 16:00:00"},
+                {"recordId": "unconfirmed", "expireTime": 1800000004u64}
+            ]
+        }});
+        let cards = parse_reset_cards(&body, 1_799_999_999_000).unwrap();
+        let actual: Vec<_> = cards
+            .iter()
+            .map(|card| (card.id.as_str(), card.label.as_str(), card.expires_at_ms))
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                (
+                    "five-hour:9007199254740993",
+                    "5 小时重置卡",
+                    Some(1_800_000_000_000)
+                ),
+                (
+                    "weekly:9007199254740993",
+                    "周重置卡",
+                    Some(1_800_000_001_000)
+                ),
+                ("weekly:millis", "周重置卡", Some(1_800_000_002_000)),
+                ("weekly:offset", "周重置卡", Some(1_800_000_003_000)),
+                ("five-hour:5", "5 小时重置卡", None),
+                ("weekly:unknown", "周重置卡", None),
+            ]
+        );
+    }
+
+    #[test]
+    fn reset_cards_distinguish_empty_from_api_errors() {
+        for body in [
+            json!({"code": 200, "data": {"fiveHourResets": [], "weekResets": []}}),
+            json!({"code": "0", "data": null}),
+            json!({"success": true, "data": {"weekResets": null}}),
+        ] {
+            assert!(parse_reset_cards(&body, 0).unwrap().is_empty());
+        }
+        for body in [
+            json!({"success": true, "code": 1000}),
+            json!({"success": false, "code": 200}),
+            json!({"data": {}}),
+            json!({"code": 200, "data": []}),
+            json!({"code": 200, "data": {"weekResets": false}}),
+        ] {
+            assert!(parse_reset_cards(&body, 0).is_err(), "{body}");
+        }
+    }
+
+    #[test]
+    fn reset_cards_use_regional_api_hosts() {
+        for base in ["https://open.bigmodel.cn", "https://api.z.ai"] {
+            let url = reset_cards_url(&format!("{base}/api/anthropic/?old=query")).unwrap();
+            assert_eq!(
+                url.as_str(),
+                format!("{base}/api/biz/customer-package-reset/list?targetType=PERSONAL"),
+            );
+        }
+    }
+
+    #[test]
+    fn quota_snapshot_defaults_missing_reset_cards() {
+        let snapshot: QuotaSnapshot =
+            serde_json::from_value(json!({"ok": true, "fetched_at_ms": 123})).unwrap();
+        assert!(snapshot.cards.cards.is_empty());
+        assert!(snapshot.cards.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn reset_cards_and_quota_are_fetched_in_parallel_and_fail_independently() {
+        let quota = ("200 OK", r#"{"success":true,"data":{"level":"max"}}"#);
+        for (response, error) in [
+            (
+                ("503 Service Unavailable", "upstream unavailable"),
+                "HTTP 503",
+            ),
+            (
+                ("200 OK", r#"{"success":false,"code":1000,"msg":"denied"}"#),
+                "code 1000",
+            ),
+            (("200 OK", "not JSON"), "响应解析失败"),
+        ] {
+            let snapshot = poll_mock(quota, response).await;
+            assert!(snapshot.ok);
+            assert!(snapshot.error.is_none());
+            assert_eq!(snapshot.level.as_deref(), Some("max"));
+            assert!(snapshot.cards.cards.is_empty());
+            assert!(snapshot.cards.error.unwrap().contains(error));
+        }
+
+        let snapshot = poll_mock(
+            ("500 Internal Server Error", r#"{"success":false}"#),
+            (
+                "200 OK",
+                r#"{"code":200,"data":{"weekResets":[{"recordId":1,"available":true}]}}"#,
+            ),
+        )
+        .await;
+        assert!(!snapshot.ok);
+        assert!(snapshot.error.unwrap().contains("HTTP 500"));
+        assert!(snapshot.cards.error.is_none());
+        assert_eq!(snapshot.cards.cards[0].id, "weekly:1");
+    }
+
+    async fn poll_mock(quota: (&str, &str), cards: (&str, &str)) -> QuotaSnapshot {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mock = async {
+            let mut requests = Vec::new();
+            // 收齐两个请求再响应，确保串行实现无法通过测试。
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut lines = BufReader::new(stream).lines();
+                let response = match lines.next_line().await.unwrap().unwrap().as_str() {
+                    "GET /api/monitor/usage/quota/limit HTTP/1.1" => quota,
+                    "GET /api/biz/customer-package-reset/list?targetType=PERSONAL HTTP/1.1" => {
+                        cards
+                    }
+                    request => panic!("意外的请求: {request}"),
+                };
+                let mut authenticated = false;
+                while let Some(header) = lines.next_line().await.unwrap() {
+                    if header.is_empty() {
+                        break;
+                    }
+                    authenticated |= header.eq_ignore_ascii_case("authorization: mock-plan-key");
+                }
+                assert!(authenticated);
+                requests.push((lines.into_inner().into_inner(), response));
+            }
+            for (mut stream, (status, body)) in requests {
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len(),
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        };
+        let (_, snapshot) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(mock, poll_once(&client, &base, Some("mock-plan-key")))
+        })
+        .await
+        .expect("轮询未在响应前发出两个请求");
+        snapshot
+    }
 
     /// 与 zcode.cjs 中 createZCodeCredentialCipher 对应的 node 加密器（测试用镜像实现）
     #[test]

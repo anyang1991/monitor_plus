@@ -1,6 +1,7 @@
 mod config;
 mod glm;
 mod gpt;
+mod reset_cards;
 mod servers;
 mod tibo;
 mod updater;

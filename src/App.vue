@@ -5,8 +5,10 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import GlmPanel from "./components/GlmPanel.vue";
 import GptPanel from "./components/GptPanel.vue";
+import ResetCardsPanel from "./components/ResetCardsPanel.vue";
 import ServerCard from "./components/ServerCard.vue";
 import SettingsPanel from "./components/SettingsPanel.vue";
+import { describeResetCards } from "./reset-cards";
 import type { QuotaSnapshot, GptSnapshot, TiboSnapshot, ServerUpdate, AppConfig } from "./types";
 
 const glmSnap = ref<QuotaSnapshot | null>(null);
@@ -17,6 +19,21 @@ const config = ref<AppConfig | null>(null);
 const opacity = ref(1);
 const collapsed = ref(false);
 const showSettings = ref(false);
+const cardsNow = ref(Date.now());
+
+const resetCards = computed(() => [
+  {
+    name: "Codex",
+    view: describeResetCards(
+      gptSnap.value ? gptSnap.value.cards : null,
+      cardsNow.value,
+      gptSnap.value?.configured === false,
+    ),
+  },
+  { name: "GLM", view: describeResetCards(glmSnap.value ? glmSnap.value.cards : null, cardsNow.value) },
+]);
+
+let cardsTimer: number | undefined;
 
 const serverNames = computed(() => {
   const names: { id: string; name: string }[] = [];
@@ -48,6 +65,7 @@ let unlisteners: UnlistenFn[] = [];
 
 
 onMounted(async () => {
+  cardsTimer = window.setInterval(() => (cardsNow.value = Date.now()), 1000);
   config.value = await invoke<AppConfig>("get_config");
   opacity.value = config.value.opacity;
   collapsed.value = config.value.collapsed;
@@ -65,6 +83,7 @@ onMounted(async () => {
 
 onUnmounted(() => {
   unlisteners.forEach((u) => u());
+  window.clearInterval(cardsTimer);
   window.clearTimeout(adaptiveTimer);
 });
 
@@ -149,27 +168,37 @@ function onSaved(cfg: AppConfig) {
 /** 收起态宽度自适应：量出 .mini 内容实际宽度，通知 Rust 调整窗口 */
 let adaptiveTimer: number | undefined;
 function requestAdaptiveWidth() {
+  window.clearTimeout(adaptiveTimer);
   // 注意不能拿 showSettings 当守卫：展开态开着设置面板再收起时，
   // showSettings 仍为 true，会把收起条永久卡在固定宽度（v0.2.2 卡 400 的根因）。
   // 设置面板只渲染在展开分支里，收起态它必然已卸载，无需防它。
   if (!collapsed.value) return;
-  window.clearTimeout(adaptiveTimer);
   adaptiveTimer = window.setTimeout(() => {
     const mini = document.querySelector(".mini") as HTMLElement | null;
-    if (!mini) return;
+    if (!mini?.parentElement) return;
     const prev = mini.style.width;
     mini.style.width = "max-content";
     const content = Math.ceil(mini.getBoundingClientRect().width);
     mini.style.width = prev;
     const hasServers = !!document.querySelector(".mini-row.srvs");
-    const target = Math.min(900, Math.max(300, content + 2)); // +2 补窗口边框
-    // 与当前窗口实际宽度比，而不是上次请求值：折叠状态切换后
-    // lastRequestedW 已过期，会导致该调的 resize 被阈值吞掉
-    if (Math.abs(target - window.innerWidth) < 3) return; // 已在目标宽度，不抖动
-    invoke("resize_widget", { width: target, height: hasServers ? 62 : 36 });
+    const targetWidth = Math.min(900, Math.max(300, content + 2)); // +2 补窗口边框
+    const targetHeight = hasServers ? 80 : 54;
+    const currentSize = mini.parentElement.getBoundingClientRect();
+    // 宽度和高度都要和当前窗口比较：服务器行增减时宽度可能不变，
+    // 只判断宽度会吞掉高度 resize，导致折叠条第二行被裁掉。
+    if (
+      Math.abs(targetWidth - currentSize.width) < 3 &&
+      Math.abs(targetHeight - currentSize.height) < 3
+    ) {
+      return;
+    }
+    invoke("resize_widget", { width: targetWidth, height: targetHeight }).catch((error) =>
+      console.error("resize widget failed:", error),
+    );
   }, 200);
 }
 
+// 重置卡摘要为固定宽度，倒计时和卡片切换无需重设窗口。
 watch([collapsed, glmSnap, gptSnap, miniServers, serverNames], requestAdaptiveWidth);
 watch(showSettings, requestAdaptiveWidth);
 
@@ -177,7 +206,7 @@ watch(showSettings, requestAdaptiveWidth);
 
 <template>
   <div class="widget" :style="{ opacity }">
-    <!-- 折叠：两行紧凑条（上：大模型，下：服务器） -->
+    <!-- 折叠：额度、重置卡到期和可选的服务器行 -->
     <div v-if="collapsed" class="mini" @dblclick="toggleCollapse">
       <div class="mini-row" data-tauri-drag-region>
         <span class="mini-brand" data-tauri-drag-region>GLM</span>
@@ -207,11 +236,23 @@ watch(showSettings, requestAdaptiveWidth);
               {{ gptSnap?.weekly?.used_percent ?? "--" }}%</b>
           </span>
           <i class="mini-sep" />
-          <span class="mv" :title="tiboTitle">
-            重置 <b :style="{ color: tiboColor }">{{ tiboNextShort }}</b>
+          <span class="mv mini-announcement" :title="tiboTitle">
+            X 官宣 <b :style="{ color: tiboColor }">{{ tiboNextShort }}</b>
           </span>
         </template>
         <button class="mini-expand" title="展开" @click="toggleCollapse">⌃</button>
+      </div>
+      <div class="mini-row mini-cards">
+        <span class="mv">重置卡到期</span>
+        <span
+          v-for="{ name, view } in resetCards"
+          :key="name"
+          class="mv mini-card"
+          :title="`${name}\n${view.tooltip}`"
+        >
+          <span>{{ name }}</span>
+          <b :class="{ 'mini-card-error': view.error }">{{ view.next?.countdown.compact ?? view.status }}</b>
+        </span>
       </div>
       <div v-if="miniServers.length" class="mini-row srvs">
         <span v-for="s in miniServers" :key="s.id" class="mini-srv" :title="s.title">
@@ -250,6 +291,7 @@ watch(showSettings, requestAdaptiveWidth);
         <div class="content">
           <GlmPanel :snap="glmSnap" />
           <GptPanel :snap="gptSnap" :tibo="tiboSnap" />
+          <ResetCardsPanel :providers="resetCards" />
           <div class="section-head">服务器</div>
           <div class="server-list">
             <ServerCard
@@ -365,7 +407,7 @@ body {
   padding: 5px 10px 4px;
 }
 
-/* 折叠：两行紧凑条（上大模型 / 下服务器） */
+/* 折叠：额度、重置卡到期和可选的服务器行 */
 .mini {
   height: 100%;
   display: flex;
@@ -383,6 +425,28 @@ body {
 }
 .mini-row.srvs {
   gap: 12px;
+}
+.mini-row.mini-cards {
+  gap: 8px;
+  line-height: 16px;
+}
+.mini-announcement {
+  min-width: 0;
+  flex-shrink: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mini-card {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+}
+.mini-card > b {
+  width: 4.5em;
+  color: #b9b9ff;
+}
+.mini-card > .mini-card-error {
+  color: #f56c6c;
 }
 .mini-brand {
   font-size: 10px;
