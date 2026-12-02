@@ -102,12 +102,20 @@ export interface CodexDetect {
   hint: string | null;
 }
 
+export type AnnouncementKind = "quota_reset" | "banked_card";
+
 export interface TiboSnapshot {
   ok: boolean;
   error: string | null;
   next_date: string | null;
   next_date_full: string | null;
   effective_at_ms: number | null;
+  deadline_at_ms?: number | null;
+  window_expired?: boolean;
+  event_kind?: AnnouncementKind | null;
+  confirmation?: "account" | "source" | null;
+  confirmed_at_ms?: number | null;
+  last_observed?: { kind: AnnouncementKind; at_ms: number } | null;
   summary: string | null;
   url: string | null;
   announced_at: string | null;

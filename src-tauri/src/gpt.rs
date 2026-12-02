@@ -1,6 +1,7 @@
 use crate::reset_cards::{ResetCard, ResetCardsSnapshot, parse_expiry_ms};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -68,6 +69,10 @@ pub struct GptSnapshot {
     pub credits_balance: Option<String>,
     #[serde(default)]
     pub cards: ResetCardsSnapshot,
+    #[serde(skip)]
+    pub account_key: Option<String>,
+    #[serde(skip)]
+    pub(crate) usage_server_at_ms: Option<u64>,
     pub fetched_at_ms: u64,
 }
 
@@ -248,6 +253,7 @@ fn parse_reset_cards(body: &Value) -> Result<Vec<ResetCard>, String> {
         };
     };
     let mut cards = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for row in rows {
         if row.get("status").and_then(Value::as_str) != Some("available") {
             continue;
@@ -257,6 +263,9 @@ fn parse_reset_cards(body: &Value) -> Result<Vec<ResetCard>, String> {
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty())
             .ok_or("Codex 重置卡缺少标识")?;
+        if !seen.insert(id) {
+            return Err("Codex 重置卡明细含重复标识".into());
+        }
         let label = row
             .get("title")
             .and_then(Value::as_str)
@@ -267,9 +276,10 @@ fn parse_reset_cards(body: &Value) -> Result<Vec<ResetCard>, String> {
             id: id.into(),
             label: label.into(),
             expires_at_ms: row.get("expires_at").and_then(parse_expiry_ms),
+            granted_at_ms: row.get("granted_at").and_then(parse_expiry_ms),
         });
     }
-    if count.is_some_and(|count| count > cards.len() as u64) {
+    if count.is_some_and(|count| count != cards.len() as u64) {
         return Err("Codex 未返回可用重置卡的明细".into());
     }
     Ok(cards)
@@ -286,6 +296,15 @@ pub async fn fetch_usage(
         .await
         .map_err(|e| format!("请求失败: {e}"))?;
     let status = resp.status();
+    let usage_server_at_ms = resp
+        .headers()
+        .get(reqwest::header::DATE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| {
+            time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc2822).ok()
+        })
+        .and_then(|value| u64::try_from(value.unix_timestamp()).ok())
+        .map(|seconds| seconds * 1000);
     let body: Value = resp.json().await.map_err(|e| format!("响应解析失败: {e}"))?;
     if status == reqwest::StatusCode::UNAUTHORIZED {
         return Err(
@@ -362,9 +381,14 @@ pub async fn fetch_usage(
         plan,
         plan_debug,
         cards: ResetCardsSnapshot::default(),
+        account_key: Some(account_key(
+            body["account_id"].as_str().filter(|id| !id.is_empty()).or(account_id),
+            token,
+        )),
         five_hour,
         weekly,
         credits_balance,
+        usage_server_at_ms,
         fetched_at_ms: now_ms(),
     })
 }
@@ -420,8 +444,19 @@ pub async fn poll_once(
         ..Default::default()
     });
     snapshot.key_source = Some(source.into());
+    if snapshot.account_key.is_none() {
+        snapshot.account_key = Some(account_key(account.as_deref(), &token));
+    }
     snapshot.cards = cards.into();
     snapshot
+}
+
+fn account_key(account_id: Option<&str>, token: &str) -> String {
+    let (kind, identity) = match account_id.map(str::trim).filter(|id| !id.is_empty()) {
+        Some(id) => ("account", id),
+        None => ("login", token),
+    };
+    format!("{:x}", Sha256::digest(format!("{kind}:{identity}")))
 }
 
 fn now_ms() -> u64 {

@@ -1,6 +1,6 @@
 # Monitor_Plus
 
-桌面悬浮监控小窗：同时盯住 **GLM Coding Plan 限额** 和 **多台服务器的 CPU/GPU 占用**。
+桌面悬浮监控小窗，查看 **GLM Coding Plan** 和 **GPT Codex** 的额度与重置卡，以及**多台服务器的 CPU/GPU 占用**。
 
 ![tech](https://img.shields.io/badge/Tauri-2-24C8DB) ![tech](https://img.shields.io/badge/Vue-3-42B883)
 
@@ -12,12 +12,14 @@
 - **GPT Codex 订阅限额**：ChatGPT 订阅的 5 小时 / 每周限额进度条与重置倒计时
   - 设置里点「🔍 自动检测 Codex 凭据」：自动扫描本机 `CODEX_HOME` / `~/.codex/auth.json`，读出 token 并写入配置、自动测试，无需手动粘贴
   - 未检测到时会给出针对性提示（Codex 未安装 / 已安装未登录 / API key 模式无订阅额度）；token 过期后运行一次 `codex` 再点检测即可
+- **Codex X 官宣追踪**：显示当前重置或发卡事件、窗口截止或明确的生效时间，以及站方上一轮观测。
+- **重置卡到期**：显示 Codex 与 GLM 最早到期的可用重置卡。
 - **服务器 CPU/GPU 监控**：每台服务器一张卡片——CPU 占用条、内存占用、每块 GPU 的算力利用率/显存/温度
   - 服务器端零依赖部署（一个 Python 脚本 + systemd），详见 [docs/AGENT_DEPLOY.md](docs/AGENT_DEPLOY.md)
   - 支持可选访问令牌鉴权；轮询间隔可调（2–10 秒）
 - **悬浮小窗形态**：置顶、无边框、可拖动、位置记忆；可折叠成单行迷你条；窗口透明度可调
 - **系统托盘**：显示/隐藏、退出；关闭按钮 = 隐藏到托盘；开机自启可选
-- **一键更新**：上游（GitLab 仓库）发布新版本后，设置里点「检查更新 → 下载并安装」即完成升级；发布流程见 [docs/RELEASE.md](docs/RELEASE.md)
+- **一键更新**：GitHub Releases 发布公开版后，设置里点「检查更新 → 下载并安装」即完成升级；发布流程见 [docs/RELEASE.md](docs/RELEASE.md)
 
 ## 界面结构
 
@@ -41,7 +43,7 @@
 
 ## 更新通道配置
 
-应用内置的默认更新通道是 GitHub Releases 模式（把下面地址里的 `anyang1991` 换成实际用户名后即可）：
+公开版默认使用以下 GitHub Releases 更新清单。
 
 ```
 https://github.com/anyang1991/monitor_plus/releases/latest/download/latest.json
@@ -129,7 +131,9 @@ ssh user@server "systemctl enable --now monitor-agent"
 
 GLM 配额接口：`GET {base}/api/monitor/usage/quota/limit`，认证头为 `Authorization: <api-key>`（无 Bearer 前缀）。ZCode 凭据文件（`~/.zcode/v2/credentials.json`）中的 key 为 `enc:v1:` 加密格式，本应用按 ZCode CLI 相同的密钥派生逻辑（`zcode-credential-fallback:{platform}:{homedir}:{username}` → SHA-256 → AES-256-GCM）本地解密，凭据不出本机。
 
-Codex 重置追踪：轮询 [codex-reset.com](https://codex-reset.com) 的公共聚合接口（`GET /api/feed`），该源收录 Codex 负责人 @thsottiaux 的公开帖子。应用从中筛选未来日期的重置事件（精确倒计时），无确定日期但含预告措辞时显示低置信度预告，两者皆无显示"无计划"。
+应用读取 `GET /api/feed` 和 `GET /api/forecast` 跟踪 Codex 负责人 @thsottiaux 的公开帖子。窗口按帖子 ID 关联，倒计时分别标注窗口截止与明确生效时间。API 提供的 UTC 时间按系统时区显示，带秒和 UTC 偏移。只有日期时显示原日期，悬停可查看原帖摘要。[codex-reset.com](https://codex-reset.com)
+
+应用区分站方观测与本账户确认。同一 Codex 账户的额度显著回落且下次重置时间推迟时，可确认额度提前刷新。新增可用卡 ID 或同轮授予时间可用于确认发卡。窗口到期但仍缺少同轮证据时显示「窗口已过，待确认」。
 
 ## 致谢
 

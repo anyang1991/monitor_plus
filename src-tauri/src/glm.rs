@@ -278,6 +278,7 @@ fn parse_reset_cards(body: &Value, now: u64) -> Result<Vec<ResetCard>, String> {
                 id: format!("{kind}:{id}"),
                 label: label.to_owned(),
                 expires_at_ms,
+                granted_at_ms: None,
             });
         }
     }

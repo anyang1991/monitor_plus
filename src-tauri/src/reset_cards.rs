@@ -25,6 +25,8 @@ pub struct ResetCard {
     pub id: String,
     pub label: String,
     pub expires_at_ms: Option<u64>,
+    #[serde(skip)]
+    pub granted_at_ms: Option<u64>,
 }
 
 pub fn parse_expiry_ms(value: &Value) -> Option<u64> {

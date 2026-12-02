@@ -2,6 +2,7 @@ mod config;
 mod glm;
 mod gpt;
 mod reset_cards;
+mod reset_observation;
 mod servers;
 mod tibo;
 mod updater;
@@ -322,6 +323,8 @@ fn spawn_glm_loop(app: AppHandle) {
 fn spawn_gpt_loop(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let state = app.state::<AppState>();
+        let mut observation = reset_observation::ResetObservation::default();
+        let mut last_announcement = None;
         loop {
             let (token, account, secs) = {
                 let cfg = state.current_config();
@@ -332,12 +335,23 @@ fn spawn_gpt_loop(app: AppHandle) {
                 )
             };
             let client = gpt::pick_client(&state.gpt_proxy_client, &state.direct_client).clone();
-            let snapshot = gpt::poll_once(&client, token.as_deref(), account.as_deref()).await;
-            state.monitor_snapshots.lock().unwrap().gpt = Some(snapshot.clone());
+            let (snapshot, tibo_snapshot) = tokio::join!(
+                gpt::poll_once(&client, token.as_deref(), account.as_deref()),
+                tibo::poll_once(&client),
+            );
+            let current = state.current_config();
+            if current.gpt.access_token != token || current.gpt.account_id != account {
+                continue;
+            }
+
+            let mut tibo_snapshot = tibo::reconcile(&mut last_announcement, tibo_snapshot);
+            observation.apply(&snapshot, &mut tibo_snapshot);
+            {
+                let mut snapshots = state.monitor_snapshots.lock().unwrap();
+                snapshots.gpt = Some(snapshot.clone());
+                snapshots.tibo = Some(tibo_snapshot.clone());
+            }
             let _ = app.emit("gpt-update", &snapshot);
-            // Tibo 重置官宣追踪：同一节拍轮询（codex-reset.com 公共源）
-            let tibo_snapshot = tibo::poll_once(&client).await;
-            state.monitor_snapshots.lock().unwrap().tibo = Some(tibo_snapshot.clone());
             let _ = app.emit("tibo-update", &tibo_snapshot);
             tokio::select! {
                 _ = tokio::time::sleep(std::time::Duration::from_secs(secs)) => {}

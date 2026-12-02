@@ -90,17 +90,33 @@ const rows = computed(() => {
     </template>
     <div v-if="tibo" class="quota-row" :title="announcement.tip">
       <div class="quota-line">
-        <span class="quota-label">X 官宣重置</span>
+        <span class="quota-label">{{ announcement.label }}</span>
         <span class="quota-pct" :style="{ color: announcement.color }">{{ announcement.value }}</span>
       </div>
       <div v-if="announcement.detail" class="quota-sub">
         <span class="quota-usage announcement-detail">{{ announcement.detail }}</span>
+      </div>
+      <div v-if="tibo.ok" class="quota-sub announcement-source">
+        <span v-if="announcement.previous">{{ announcement.previous }}</span>
+        <a
+          href="https://codex-reset.com/"
+          target="_blank"
+          rel="noopener noreferrer"
+        >codex-reset.com</a>
       </div>
     </div>
   </div>
 </template>
 
 <style scoped>
+.announcement-source {
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+.announcement-source a {
+  color: inherit;
+  text-underline-offset: 2px;
+}
 .announcement-detail {
   overflow-wrap: anywhere;
 }
